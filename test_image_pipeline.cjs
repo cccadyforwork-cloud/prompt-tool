@@ -123,7 +123,7 @@ vm.runInContext('extractSupplierSourceText("<html></html>", () => {}, "web", "so
     const metadata = urls.map((url) => ({url, sku_match: 'manual_review', image_type: 'feature'}));
     const candidates = vm.createContext({
       selectedTemplate: () => ({id: 'scene'}), sellingPointGroupForImageTitle: () => [],
-      visualPlanForPoints: () => null,
+      sellingPointPlanForSlot: (id) => ({route: id === '5' ? 'scene_use' : 'product_proof'}),
       visualPlanContext: () => ({routes: ['scene_use', 'product_proof']}),
       referenceMetaItemsForSku: () => metadata,
       referenceImagesBySku: {green: urls, blue: urls}, availableReferenceImageUrls: urls,
@@ -191,10 +191,9 @@ vm.runInContext('extractSupplierSourceText("<html></html>", () => {}, "web", "so
     assert.deepEqual([...requestBodies[1].images], [urls[1], urls[0]],
       'automatic generation keeps the existing automatic filtering and ordering behavior');
     candidates.sellingPointGroupForImageTitle = () => ['Verified feature'];
-    candidates.visualPlanForPoints = () => ({
-      route: 'scene_use',
+    candidates.sellingPointPlanForSlot = () => ({route: 'scene_use', plan: {
       evidenceUrls: [urls[2], urls[3], urls[4]],
-    });
+    }});
     const cappedManual = vm.runInContext(
       `manualGenerationReferencesForCard({id:'5'}, {sellingPointVisualEvidence:[],useBehavior:{mode:'active',imageUrl:'${urls[1]}'}}, {id:'green'}, ['${urls[0]}','${urls[5]}','${urls[6]}'])`,
       candidates,
@@ -221,7 +220,7 @@ vm.runInContext('extractSupplierSourceText("<html></html>", () => {}, "web", "so
     ];
     candidates.sellingPointActionDependency = (claims) => /spray/i.test(claims.join(' ')) ? 4 : 0;
     candidates.sellingPointGroupForImageTitle = (_template, id) => [id === '5' ? 'Spray range' : 'Precise control'];
-    candidates.visualPlanForPoints = (points) => ({route: points[0] === 'Spray range' ? 'scene_use' : 'product_proof'});
+    candidates.sellingPointPlanForSlot = (id) => ({route: id === '5' ? 'scene_use' : 'product_proof'});
     const proofRefs = vm.runInContext(
       `generationReferencesForCard({id:'6'}, {sellingPointVisualEvidence:[{claim:'Spray range',imageUrl:'${urls[2]}'}],useBehavior:{mode:'active',imageUrl:'${urls[1]}'}}, {id:'green'}, ['${urls[1]}','${urls[2]}','${urls[0]}','${urls[3]}'])`,
       candidates,
@@ -265,7 +264,8 @@ vm.runInContext('extractSupplierSourceText("<html></html>", () => {}, "web", "so
       selectedTemplate: () => ({id: 'scene', imageTypes: [{id: '5'}, {id: '6'}]}),
       sellingPointReviewForSku: () => selectedSku.review || null,
       normalizeSellingPointEntries: (entries) => entries,
-      sellingPointCandidates: () => selectedClaims,
+      uniqueExtractedSellingPoints: () => selectedClaims,
+      splitSellingPointText: () => selectedClaims,
       comparablePromptItem: (claim) => claim.toLowerCase(),
       sellingPointActionDependency: (claims) => /spray|atomization/i.test(claims.join(' ')) ? 4 : 1,
     });
@@ -279,12 +279,16 @@ vm.runInContext('extractSupplierSourceText("<html></html>", () => {}, "web", "so
       [selectedClaims[0].toLowerCase(), selectedClaims[2].toLowerCase()],
       [selectedClaims[1].toLowerCase()],
     ];
-    assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(sellingPointDisplayGroups())', selection)),
+    assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(sellingPointImageSelection().groups)', selection)),
       [[selectedClaims[0], selectedClaims[2]], [selectedClaims[1]]],
       'each image can retain one or two chosen claims');
     selectedSku.review = {locked: true, selectedEntries: [{claim: selectedClaims[0]}, {claim: selectedClaims[2]}]};
     assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(sellingPointImageSelection().points)', selection)),
       [selectedClaims[0], selectedClaims[2]], 'a locked review limits planning choices to checked claims');
+    selectedSku.sellingPointImageChoices.scene = [[], [selectedClaims[2].toLowerCase()]];
+    assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(sellingPointPlanSlots())', selection)),
+      [{type: {id: '6'}, slotIndex: 1, points: [selectedClaims[2]]}],
+      'clearing image 5 keeps the selection in image 6');
     const visualRuleStart = source.indexOf('function sellingPointClaimCopyRule(');
     const visualRuleEnd = source.indexOf('function conciseSceneModulePrompt(', visualRuleStart);
     assert.ok(visualRuleStart >= 0 && visualRuleEnd > visualRuleStart);
@@ -379,7 +383,7 @@ vm.runInContext('extractSupplierSourceText("<html></html>", () => {}, "web", "so
       cleanFieldDisplayValue: String,
       splitUseSceneText: (value) => String(value).split(';').filter(Boolean),
       sellingPointGroups: (_facts, index) => [index === 0 ? 'Claim A' : 'Claim B'],
-      visualPlanForPoints: () => null,
+      sellingPointPlanForSlot: (id) => ({route: id === '5' ? 'scene_use' : 'product_proof'}),
       visualPlanContext: () => ({routes: ['scene_use', 'product_proof']}),
       sellingPointHeadlineForClaim: (claim) => claim,
       sellingPointBodyCopy: (claim) => `${claim} explained.`,
@@ -410,8 +414,8 @@ vm.runInContext('extractSupplierSourceText("<html></html>", () => {}, "web", "so
     const scenePrompts = Object.fromEntries(['1A','1B','2','3','4','5','6','7'].map((id) =>
       [id, vm.runInContext(`conciseSceneModulePrompt("${id}", regularFacts)`, summary)]));
     assert.match(scenePrompts['1A'], /large enough to inspect its true silhouette/);
-    summary.visualPlanForPoints = () => ({status: 'ready', route: 'product_proof', label: 'Verified Product Detail',
-      visual_prompt: 'Close product detail fills the frame with source-accurate material and construction.'});
+    summary.sellingPointPlanForSlot = () => ({route: 'product_proof', plan: {status: 'ready', label: 'Verified Product Detail',
+      visual_prompt: 'Close product detail fills the frame with source-accurate material and construction.'}});
     const plannedProductProof = vm.runInContext('conciseSceneModulePrompt("6", regularFacts)', summary);
     assert.match(plannedProductProof, /VISUAL PLAN: Close product detail fills the frame/,
       'confirmed product-proof plan is embedded in its generated prompt');

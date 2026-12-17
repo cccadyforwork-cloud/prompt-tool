@@ -640,7 +640,8 @@ body {
   box-shadow: 0 5px 14px rgba(19, 23, 51, 0.05);
 }
 
-.visual-plan-choice-card > strong {
+.visual-plan-choice-card > strong,
+.visual-plan-choice-card > legend {
   display: block;
   margin-bottom: 10px;
   color: var(--accent);
@@ -666,7 +667,33 @@ body {
   font-size: 12px;
 }
 
-.visual-plan-status {
+.visual-plan-choice-card .visual-plan-checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  padding: 6px 0;
+  cursor: pointer;
+}
+
+.visual-plan-checkbox input[type="checkbox"] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 1px 0 0;
+  accent-color: var(--accent);
+}
+
+.visual-plan-choice-card .visual-plan-checkbox > span {
+  margin: 0;
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.visual-plan-status,
+.visual-plan-choice-hint {
   margin: 12px 0 0;
   color: var(--muted);
   font-size: 11px;

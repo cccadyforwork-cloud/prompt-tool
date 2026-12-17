@@ -4,14 +4,16 @@ const vm = require('node:vm');
 const source = fs.readFileSync(`${__dirname}/app.js`, 'utf8');
 const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
 
-async function check(route, firstRoute, paired, omitPlan = false) {
-  const claims = ['Covers 12 full months of 2027 planning', 'US holidays are marked on the calendar grid', 'Features twin-wire spiral binding'];
-  const groups = [paired ? claims.slice(0, 2) : claims.slice(0, 1), claims.slice(2)];
+async function check(route, firstRoute, paired, omitPlan = false, assignments) {
+  const claims = ['Covers 12 full months of 2027 planning', 'US holidays are marked on the calendar grid', 'Features twin-wire spiral binding', 'Includes reinforced hanging eyelet'];
+  const groups = assignments?.map(group => group.map(index => claims[index]))
+    || [paired ? claims.slice(0, 2) : claims.slice(0, 1), claims.slice(2, 3)];
   const plans = groups.map((points, groupIndex) => ({groupIndex, status: 'ready', route: groupIndex ? 'product_proof' : firstRoute,
     label: groupIndex ? 'Twin Wire Binding' : '2027 Holiday Calendar',
     visual_prompt: groupIndex ? 'Close view of the confirmed binding.' : 'Calendar on a wall; readable month grid.'}));
   const facts = {productName: '2027 wacky dogs wall calendar', color: 'Multicolor', scene: 'Home wall display'};
-  const sku = {id: 'calendar'};
+  const sku = {id: 'calendar', sceneSellingPointOrderV2: true,
+    sellingPointImageChoices: {scene: groups.map(group => group.map(claim => claim.toLowerCase()))}};
   const template = {id: 'scene', imageTypes: ['5', '6'].map(id => ({id, name: `Image ${id}`}))};
   const button = {textContent: 'Confirm', disabled: false, isConnected: true};
   const status = {textContent: ''};
@@ -24,12 +26,12 @@ async function check(route, firstRoute, paired, omitPlan = false) {
     currentFieldSignature: () => 'unchanged', currentPromptData: () => facts, promptFacts: () => facts,
     visualPlanContext: () => ({groups, routes: [firstRoute, 'product_proof']}),
     visualPlanParametersConfirmed: () => true, currentVisualPlans: () => plans,
-    visualPlanForPoints: points => plans[groups.findIndex(group => JSON.stringify(group) === JSON.stringify(points))],
+    sellingPointReviewForSku: () => ({locked: true, selectedEntries: claims.map(claim => ({claim}))}),
+    normalizeSellingPointEntries: entries => entries,
     applyVisualPlanDecision: (_sku, _facts, plan, decision) => {plan.humanDecision = decision;},
     promptCardKey: (_sku, _template, type) => type.id,
     persistWorkspaceSnapshot() {}, showWorkflowPage: page => {context.entered = page;},
     splitUseSceneText: value => value ? value.split(';') : [],
-    sellingPointGroups: (_facts, index) => groups[index], limitedSellingPoints: (points, limit) => points.slice(0, limit),
     sellingPointVisualRouteRule: value => value, sellingPointClaimVisualRule: points => points.join(' + '),
     sourceUseBehaviorRule: () => 'Use the confirmed passive display.',
     shortOptionText: () => '', compactSkuOptionText: () => '', dimensionListItems: () => [], promptContextText: () => '',
@@ -40,7 +42,9 @@ async function check(route, firstRoute, paired, omitPlan = false) {
   });
   vm.runInContext([
     section('function bracketPromptVariables(', 'function readFieldValue('),
-    section('function sellingPointHeadlineForClaim(', 'function sellingPointClaimCopyRule('),
+    section('const sellingPointSlotIdsByTemplate =', 'function clampSellingPointTitle('),
+    section('function sellingPointPlanForSlot(', 'function sellingPointPlanIsSkipped('),
+    section('function sellingPointHeadlineForClaim(', 'function sellingPointProofInsetRule('),
     section('function conciseSceneModulePrompt(', 'function featureModulePrompt('),
     section('function promptFor(', 'function promptImageDisplayTitle('),
     section('async function confirmParameterOutputs(', 'async function confirmParametersAndSellingPoints('),
@@ -59,7 +63,12 @@ async function check(route, firstRoute, paired, omitPlan = false) {
     assert.equal(context.entered, 'studio', `${route}/${firstRoute}/${paired}: ${status.textContent}`);
     assert.match(context.promptStore[0].promptEn, /【Covers 12 full months/);
     if (firstRoute !== 'scene_use') assert.ok(context.promptStore[0].promptEn.includes(plans[0].visual_prompt));
-    if (paired) assert.ok(context.promptStore[0].promptEn.includes(claims[1]), 'both selected claims remain in the prompt');
+    assert.ok(context.promptStore[1].promptEn.includes(plans[1].visual_prompt));
+    groups.forEach((group, index) => {
+      const prompt = context.promptStore[index].promptEn.replace(/[【】]/g, '');
+      group.forEach(claim => assert.ok(prompt.includes(claim), `image ${index + 5} includes "${claim}"`));
+      claims.filter(claim => !group.includes(claim)).forEach(claim => assert.ok(!prompt.includes(claim)));
+    });
     assert.ok(plans.every(plan => plan.humanDecision === 'show'));
   }
   assert.equal(button.disabled, false);
@@ -72,5 +81,7 @@ async function check(route, firstRoute, paired, omitPlan = false) {
     }
   }
   await check('competitor', 'flexible', true, true);
-  console.log('Plan confirmation: both analysis routes, all visual routes, single/paired claims and missing-plan guard passed.');
+  await check('web', 'flexible', true, false, [[0, 2], [1, 3]]);
+  await check('web', 'scene_use', true, false, [[0, 1, 2, 3], [0, 1, 2, 3]]);
+  console.log('Plan confirmation: both analysis routes, all visual routes, independent selections, repeated groups and missing-plan guard passed.');
 })().catch(error => {console.error(error); process.exitCode = 1;});

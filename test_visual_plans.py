@@ -61,14 +61,14 @@ class VisualPlanTests(unittest.TestCase):
                          subject="主体", action="具体动作", composition="构图", basis="依据",
                          difference="区别", reason="", visual_prompt=f"Demonstration {index}", evidenceUrls=[]), **changes)
 
-    def run_planner(self, plans, evidence=None, routes=None):
+    def run_planner(self, plans, evidence=None, routes=None, groups=None):
         def response(value):
             return io.BytesIO(json.dumps({"output": [{"type": "message", "content": [
                 {"type": "output_text", "text": json.dumps(value)}]}]}).encode())
         with patch.dict(server.os.environ, {"ARK_API_KEY": "ark-test"}), patch.object(
             server.urllib.request, "urlopen", return_value=response({"plans": plans})
         ) as urlopen:
-            payload = {"groups": [[f"claim {i}"] for i in range(len(plans))], "evidence": evidence or []}
+            payload = {"groups": groups or [[f"claim {i}"] for i in range(len(plans))], "evidence": evidence or []}
             if routes is not None:
                 payload["routes"] = routes
             result = server.create_visual_plans(payload)
@@ -93,6 +93,16 @@ class VisualPlanTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual([plan["route"] for plan in result["plans"]], ["scene_use", "product_proof"])
+
+    def test_slots_can_plan_the_same_multi_claim_group_independently(self):
+        claims = ["claim 1", "claim 2", "claim 3", "claim 4"]
+        result, status = self.run_planner(
+            [self.plan(), self.plan(1)],
+            routes=["scene_use", "product_proof"],
+            groups=[claims, claims],
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual([plan["visual_prompt"] for plan in result["plans"]], ["Demonstration 0", "Demonstration 1"])
 
     def test_self_audited_repair_is_used(self):
         repaired = self.plan(action="确认动作占主要画面", visual_prompt="Concrete supported action fills the frame")

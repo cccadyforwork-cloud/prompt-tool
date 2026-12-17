@@ -677,7 +677,7 @@ async function confirmParameterOutputs() {
       const expected = bracketPromptVariables(promptFor(template.id, type.id, sku, latestData), latestFacts, type.id);
       if (!item || item.promptEn !== expected) throw new Error("提示词尚未同步最新参数，请再点一次确认。");
       if (!points.length) continue;
-      const plan = visualPlanForPoints(points, latestFacts);
+      const { plan } = sellingPointPlanForSlot(type.id, latestFacts, template);
       if (plan?.status === "ready") {
         const conciseScenePlan = template.id === "scene" && ["5", "6"].includes(String(type.id));
         // Parameter highlighting adds brackets and padding inside quoted copy.
@@ -686,10 +686,12 @@ async function confirmParameterOutputs() {
         const includesPlanText = (text) => readablePrompt.includes(String(text).replace(/\s/g, ""));
         const planIncluded = conciseScenePlan
           ? includesPlanText(plan?.route === "product_proof"
-            ? "TASK: Present only this source-verified selling point:"
-            : "TASK: Visually prove only this current selling point:")
-            && includesPlanText(`"${sellingPointHeadlineForClaim(points[0], plan?.label)}"`)
-            && includesPlanText(`"${sellingPointBodyCopy(points[0])}"`)
+            ? "TASK: Present only the source-verified selling points:"
+            : "TASK: Visually prove only the selected selling points:")
+            && points.every((point, index) => (
+              includesPlanText(`"${sellingPointHeadlineForClaim(point, index === 0 ? plan.label : "")}"`)
+              && includesPlanText(`"${sellingPointBodyCopy(point)}"`)
+            ))
             && (plan?.route === "scene_use"
               ? item.promptEn.includes("OPERATION:")
               : item.promptEn.includes("VISUAL PLAN:"))
@@ -9986,7 +9988,9 @@ function sellingPointImageSelection(facts = {}, sku = selectedSku(), template = 
   const review = sku && sellingPointReviewForSku(sku, false);
   const points = review?.locked && review.selectedEntries?.length
     ? normalizeSellingPointEntries(review.selectedEntries).map((entry) => entry.claim)
-    : sellingPointCandidates(facts, 6);
+    : template.id === "scene"
+      ? uniqueExtractedSellingPoints(splitSellingPointText(facts.sellingPoints), 12)
+      : sellingPointCandidates(facts, 6);
   const slots = (sellingPointSlotIdsByTemplate[template.id] || [])
     .map((id) => template.imageTypes.find((type) => type.id === id))
     .filter(Boolean);
@@ -9995,13 +9999,15 @@ function sellingPointImageSelection(facts = {}, sku = selectedSku(), template = 
   slots.forEach((_, slotIndex) => {
     const savedKeys = Array.isArray(saved[slotIndex]) ? saved[slotIndex] : [saved[slotIndex]];
     const chosen = savedKeys.map((key) => points.find((point) => comparablePromptItem(point) === key))
-      .filter((point, index, items) => point && items.indexOf(point) === index).slice(0, 2);
-    if (!chosen.length) {
+      .filter((point, index, items) => point && items.indexOf(point) === index);
+    const cleared = template.id === "scene" && sku?.sceneSellingPointOrderV2
+      && Array.isArray(saved[slotIndex]) && !savedKeys.length;
+    if (!chosen.length && !cleared) {
       const used = groups.flat();
       const next = points.find((point) => !used.includes(point));
       if (next) chosen.push(next);
     }
-    groups.push(chosen);
+    groups.push(template.id === "scene" ? chosen : chosen.slice(0, 2));
   });
   // Older scene workspaces chose the product-only point for 5 and the use
   // point for 6. Move the more action-dependent claim into the new use slot
@@ -10014,12 +10020,14 @@ function sellingPointImageSelection(facts = {}, sku = selectedSku(), template = 
   return { points, slots, groups, indices: groups.map((group) => points.indexOf(group[0])) };
 }
 
-function sellingPointDisplayGroups(facts = {}) {
-  return sellingPointImageSelection(facts).groups.filter((group) => group.length);
+function sellingPointPlanSlots(facts, template = selectedTemplate()) {
+  const { slots, groups } = sellingPointImageSelection(facts, selectedSku(), template);
+  return slots.flatMap((type, slotIndex) => groups[slotIndex].length
+    ? [{type, slotIndex, points: groups[slotIndex]}] : []);
 }
 
-function sellingPointGroups(facts, groupIndex = 0) {
-  return sellingPointDisplayGroups(facts)[groupIndex] || [];
+function sellingPointGroups(facts, slotIndex = 0) {
+  return sellingPointImageSelection(facts).groups[slotIndex] || [];
 }
 
 function clampSellingPointTitle(value, fallback = "Info") {
@@ -10071,7 +10079,7 @@ function sellingPointFocusText(points, fallback = "verified product detail") {
 }
 
 function sellingPointDisplayText(points, fallback = "Info") {
-  return sellingPointLabels(points, conciseSellingPointLabel(fallback)).join(" + ") || conciseSellingPointLabel(fallback);
+  return points.map((point) => conciseSellingPointLabel(point, fallback)).join(" + ") || conciseSellingPointLabel(fallback);
 }
 
 function sellingPointHeadlineRule(points) {
@@ -10093,7 +10101,7 @@ function sellingPointEvidenceMatchesClaim(point, evidence) {
 function matchedSellingPointVisualEvidence(points, facts = {}) {
   const evidenceItems = Array.isArray(facts.sellingPointVisualEvidence) ? facts.sellingPointVisualEvidence : [];
   const usedUrls = new Set();
-  return limitedSellingPoints(points, 2).flatMap((point) => {
+  return points.flatMap((point) => {
     const match = evidenceItems.find((item) => !usedUrls.has(item.imageUrl) && sellingPointEvidenceMatchesClaim(point, item));
     if (!match) return [];
     usedUrls.add(match.imageUrl);
@@ -10206,16 +10214,17 @@ function sellingPointVisualRouteRule(route) {
   return "Use the source-supported proof method that most clearly demonstrates the selected selling point while preserving the exact current product.";
 }
 
-function visualPlanContext(facts) {
+function visualPlanContext(facts, template = selectedTemplate()) {
   // Product dimensions belong to the dedicated parameter/explanation image.
   // They must update that prompt without invalidating an already approved
   // selling-point composition plan.
   const product = Object.fromEntries(["productName", "material", "color", "structure", "surfaceFinish", "scene", "productWeight", "capacity", "pack", "bundleComponents", "isDifferentDesignSet", "useBehavior"].map((key) => [key, facts[key] || ""]));
   if (facts.applicableRange) product.applicableRange = facts.applicableRange;
-  const groups = sellingPointDisplayGroups(facts);
-  const routes = groups.map((points, index) => sellingPointVisualRoute(selectedTemplate().id, index, groups.length, points, facts, groups));
+  const slots = sellingPointPlanSlots(facts, template);
+  const groups = slots.map(({points}) => points);
+  const routes = slots.map(({slotIndex, points}) => sellingPointVisualRoute(template.id, slotIndex, groups.length, points, facts, groups));
   const evidence = facts.sellingPointVisualEvidence || [];
-  return { product, groups, routes, evidence, sourceRoute: selectedExtractionRoute === "competitor" ? "competitor" : "supplier", template: selectedTemplate().id, plannerVersion: 13 };
+  return { product, groups, routes, evidence, sourceRoute: selectedExtractionRoute === "competitor" ? "competitor" : "supplier", template: template.id, plannerVersion: 13 };
 }
 
 function normalizeVisualPlanContext(context) {
@@ -10331,14 +10340,15 @@ function currentVisualPlans(facts) {
   }
 }
 
-function visualPlanForPoints(points, facts) {
-  const index = visualPlanContext(facts).groups.findIndex((group) => JSON.stringify(group) === JSON.stringify(points));
-  return currentVisualPlans(facts).find((plan) => plan.groupIndex === index);
+function sellingPointPlanForSlot(typeId, facts, template = selectedTemplate()) {
+  const groupIndex = sellingPointPlanSlots(facts, template).findIndex(({type}) => type.id === typeId);
+  if (groupIndex < 0) return {};
+  const plan = currentVisualPlans(facts).find((entry) => entry.groupIndex === groupIndex);
+  return { plan, route: plan?.route || visualPlanContext(facts, template).routes[groupIndex] };
 }
 
 function sellingPointPlanIsSkipped(type, facts, template = selectedTemplate()) {
-  const points = sellingPointGroupForImageTitle(template.id, type.id, facts);
-  return points.length && visualPlanForPoints(points, facts)?.humanDecision === "skip";
+  return sellingPointPlanForSlot(type.id, facts, template).plan?.humanDecision === "skip";
 }
 
 function visualPlanDecisionLabel(plan) {
@@ -10351,11 +10361,8 @@ function applyVisualPlanDecision(sku, facts, plan, decision) {
   if (!plan || !["show", "skip"].includes(decision)) return;
   plan.humanDecision = decision;
   plan.reviewed = true;
-  const points = visualPlanContext(facts).groups[plan.groupIndex] || [];
   const template = selectedTemplate();
-  const type = template.imageTypes.find((candidate) => (
-    JSON.stringify(sellingPointGroupForImageTitle(template.id, candidate.id, facts)) === JSON.stringify(points)
-  ));
+  const type = sellingPointPlanSlots(facts, template)[plan.groupIndex]?.type;
   if (!type) return;
   const state = imageGenerationByCard[promptCardKey(sku, template, type)];
   if (state?.status === "needs_plan") {
@@ -10390,10 +10397,21 @@ async function planSellingPointImages() {
     renderParameterPromptGrid();
     return;
   }
-  if (visualPlanRequests.has(sku.id)) return visualPlanRequestPromises.get(sku.id);
   const context = visualPlanContext(promptFacts(sku, currentPromptData(sku)));
   if (!context.groups.length) return;
   const signature = JSON.stringify(context);
+  const pending = visualPlanRequestPromises.get(sku.id);
+  if (pending) {
+    if (visualPlanRequests.get(sku.id) === signature) return pending;
+    await pending;
+    if (selectedSku()?.id === sku.id && currentVisualPlanConfirmationSignature(sku) === sku.confirmedSellingPointPlanInput) {
+      const latestFacts = promptFacts(sku, currentPromptData(sku));
+      if (JSON.stringify(visualPlanContext(latestFacts)) === signature && !currentVisualPlans(latestFacts).length) {
+        return planSellingPointImages();
+      }
+    }
+    return;
+  }
   let resolvePending;
   visualPlanRequestPromises.set(sku.id, new Promise((resolve) => { resolvePending = resolve; }));
   visualPlanRequests.set(sku.id, signature);
@@ -10418,8 +10436,7 @@ async function planSellingPointImages() {
     promptStore.forEach((item) => {
       const state = imageGenerationByCard[item.key];
       if (state?.status !== "needs_plan") return;
-      const points = sellingPointGroupForImageTitle(selectedTemplate().id, item.type.id, plannedFacts);
-      const plan = points.length ? visualPlanForPoints(points, plannedFacts) : null;
+      const { plan } = sellingPointPlanForSlot(item.type.id, plannedFacts);
       if (plan?.humanDecision === "show") {
         state.status = "idle";
         state.message = "已人工确认展示，可以生成图片。";
@@ -10468,18 +10485,27 @@ function visualPlanReviewHtml(facts) {
   const parametersConfirmed = visualPlanParametersConfirmed();
   const template = selectedTemplate();
   const selection = sellingPointImageSelection(facts);
+  const plannedSlots = sellingPointPlanSlots(facts, template);
   const status = visualPlanMessages.get(selectedSku().id) || "";
-  if (!context.groups.length) return `<section class="control-group visual-plan-review"><div class="visual-plan-review-heading"><div><h3>卖点图规划</h3></div></div></section>`;
+  if (!selection.points.length || !selection.slots.length) return `<section class="control-group visual-plan-review"><div class="visual-plan-review-heading"><div><h3>卖点图规划</h3></div></div></section>`;
   return `<section class="control-group visual-plan-review"><div class="visual-plan-review-heading"><div><h3>卖点图规划</h3></div>
-    <div class="visual-plan-heading-actions"><button id="planSellingPointImages" type="button" class="secondary" ${busy || !parametersConfirmed ? "disabled" : ""}>${busy ? "正在规划…" : plans.length ? "重新规划卖点图" : parametersConfirmed ? "开始规划卖点图" : "等待确认"}</button></div></div>
-    <div class="visual-plan-choice-grid">${selection.slots.map((type, index) => `<div class="visual-plan-choice-card"><strong>${escapeHtml(type.name)} · ${sellingPointVisualRouteLabel(context.routes[index] || "flexible")}</strong>
+    <div class="visual-plan-heading-actions"><button id="planSellingPointImages" type="button" class="secondary" ${busy || !parametersConfirmed || !context.groups.length ? "disabled" : ""}>${busy ? "正在规划…" : plans.length ? "重新规划卖点图" : parametersConfirmed ? "开始规划卖点图" : "等待确认"}</button></div></div>
+    ${template.id === "scene" ? '<p class="visual-plan-choice-hint">两张图独立勾选，同一个卖点可用于两张图。未勾选卖点的图位会跳过。</p>' : ""}
+    <div class="visual-plan-choice-grid">${selection.slots.map((type, index) => {
+      if (template.id === "scene") {
+        const route = sellingPointVisualRoute(template.id, index, selection.slots.length, selection.groups[index], facts, selection.groups);
+        return `<fieldset class="visual-plan-choice-card"><legend>${escapeHtml(type.name)} · ${sellingPointVisualRouteLabel(route)}</legend>
+          ${selection.points.map((point, pointIndex) => `<label class="visual-plan-checkbox"><input type="checkbox" data-scene-selling-point-slot="${index}" value="${pointIndex}"${selection.groups[index].includes(point) ? " checked" : ""}><span>${pointIndex + 1}. ${escapeHtml(point)}</span></label>`).join("")}
+        </fieldset>`;
+      }
+      return `<div class="visual-plan-choice-card"><strong>${escapeHtml(type.name)} · ${sellingPointVisualRouteLabel(context.routes[index] || "flexible")}</strong>
       <label><span>卖点 1</span><select data-selling-point-slot="${index}" data-selling-point-position="0" aria-label="${escapeHtml(type.name)}的第一个卖点"${selection.points.length ? "" : " disabled"}><option value="">请选择</option>${selection.points.map((point, pointIndex) => `<option value="${pointIndex}"${selection.groups[index]?.[0] === point ? " selected" : ""}>${pointIndex + 1}. ${escapeHtml(point)}</option>`).join("")}</select></label>
       <label><span>卖点 2（可选）</span><select data-selling-point-slot="${index}" data-selling-point-position="1" aria-label="${escapeHtml(type.name)}的第二个卖点"${selection.groups[index]?.length ? "" : " disabled"}><option value="">不添加</option>${selection.points.map((point, pointIndex) => `<option value="${pointIndex}"${selection.groups[index]?.[1] === point ? " selected" : ""}>${pointIndex + 1}. ${escapeHtml(point)}</option>`).join("")}</select></label>
-    </div>`).join("")}</div>
+    </div>`;
+    }).join("")}</div>
     ${status ? `<p class="visual-plan-status" role="status">${escapeHtml(status)}</p>` : ""}
     ${plans.map((plan) => {
-      const points = context.groups[plan.groupIndex] || [];
-      const type = selection.slots[plan.groupIndex];
+      const type = plannedSlots[plan.groupIndex]?.type;
       return `<details class="visual-plan-card"><summary class="visual-plan-card-summary"><span class="visual-plan-slot">${escapeHtml(type?.name || `卖点图 ${plan.groupIndex + 1}`)} · ${sellingPointVisualRouteLabel(context.routes[plan.groupIndex])}</span><span class="visual-plan-short-label">${plan.status === "ready" ? "方案已生成" : "需要检查"}</span></summary><div class="visual-plan-card-body">
       ${plan.status === "ready" ? `<dl>${[["goal", "本图表达"], ["subject", "主体与状态"], ["action", "动作 / 细节"], ["composition", "构图重点"], ["basis", "事实依据"], ["difference", "与其他图的区别"]].map(([key, label]) => `<div><dt>${label}</dt><dd>${escapeHtml(plan[key])}</dd></div>`).join("")}</dl>` : `<p>模型提示：${escapeHtml(plan.reason)}。可修改下方方案内容，再由右上角整体确认。</p>`}
       <details class="visual-plan-editor"><summary>修订方案内容</summary><div class="field-list" data-plan-editor="${plan.groupIndex}">
@@ -10489,11 +10515,8 @@ function visualPlanReviewHtml(facts) {
     </section>`;
 }
 
-function sellingPointImageTemplateRule(points, facts = {}, imageName = "this selling-point image") {
-  const plan = visualPlanForPoints(points, facts);
-  const context = visualPlanContext(facts);
-  const groupIndex = context.groups.findIndex((group) => JSON.stringify(group) === JSON.stringify(points));
-  const route = plan?.route || context.routes[groupIndex] || "flexible";
+function sellingPointImageTemplateRule(points, facts, imageName, typeId) {
+  const { plan, route = "flexible" } = sellingPointPlanForSlot(typeId, facts);
   const routeRule = sellingPointVisualRouteRule(route);
   const claimVisualRule = sellingPointClaimVisualRule(points, facts, route);
   const claimCopyRule = sellingPointClaimCopyRule(points, plan?.label);
@@ -10933,7 +10956,7 @@ function specModulePrompt(typeId, facts) {
     "6": {
       basic: basicImageRequirements("spec", "6"),
       details: productDetailText(facts, [], 5),
-      style: overallStyleText(facts, "6", sellingPointImageTemplateRule(sellingPointGroup1, facts, "Spec template Image 6")),
+      style: overallStyleText(facts, "6", sellingPointImageTemplateRule(sellingPointGroup1, facts, "Spec template Image 6", "6")),
     },
     "7": {
       basic: basicImageRequirements("spec", "7"),
@@ -11310,13 +11333,11 @@ function sellingPointBodyCopy(point) {
 }
 
 function sellingPointClaimCopyRule(points, plannedLabel = "") {
-  const claims = limitedSellingPoints(points, 2);
-  if (!claims.length) return "No unsupported benefit text.";
-  return `ON-IMAGE COPY: ${claims.map((claim, index) => `Claim ${index + 1}: large English headline "${sellingPointHeadlineForClaim(claim, index === 0 ? plannedLabel : "")}" (3-4 words), followed by one smaller sentence "${sellingPointBodyCopy(claim)}"`).join("; ")}. Use only these selected claims; no extra title, slogan, parameter or duplicate benefit.`;
+  if (!points.length) return "No unsupported benefit text.";
+  return `ON-IMAGE COPY: ${points.map((claim, index) => `Claim ${index + 1}: English headline "${sellingPointHeadlineForClaim(claim, index === 0 ? plannedLabel : "")}" (3-4 words), followed by one smaller sentence "${sellingPointBodyCopy(claim)}"`).join("; ")}. Use only these selected claims; no extra title, slogan, parameter or duplicate benefit.`;
 }
 
-function sellingPointProofInsetRule(points, facts = {}) {
-  const claims = limitedSellingPoints(points, 2);
+function sellingPointProofInsetRule(claims, facts = {}) {
   const evidence = matchedSellingPointVisualEvidence(claims, facts);
   const behavior = facts.useBehavior;
   const sourceOperation = behavior?.mode === "active" && behavior.imageUrl && sellingPointActionDependency(claims) > 0;
@@ -11338,12 +11359,12 @@ function sellingPointProofInsetRule(points, facts = {}) {
 }
 
 function sellingPointClaimVisualRule(points, facts = {}, route = "flexible") {
-  const claim = limitedSellingPoints(points, 2).join(" + ");
+  const claim = points.join(" + ");
   if (!claim) return "Use only verified product details.";
   if (route === "product_proof") {
     return `CLAIM-SPECIFIC VISUAL: ${claim}. Make authentic material, finish and claim-relevant detail the visual priority; only a source-backed passive surface effect may appear directly on the product. Keep glossy or translucent edges crisp with controlled highlights. ${sellingPointProofInsetRule(points, facts)} Use an editorial title and small supporting sentence with ample negative space, aligned to the product rather than boxed or stickered.`;
   }
-  return `CLAIM-SPECIFIC VISUAL: The selected benefit is ${claim}. Make the main demonstration, any supporting detail and the caption all communicate that same benefit. Use source-verified operation and physical effects only; do not insert a generic action cue that fails to explain the selected point. Keep the current product recognizable and its real material, surface and color convincingly rendered.`;
+  return `CLAIM-SPECIFIC VISUAL: ${claim}. Make the main demonstration and supporting details communicate the selected benefits. Use source-verified operation and physical effects only; do not insert generic action cues. Keep the current product recognizable and its real material, surface and color convincingly rendered.`;
 }
 
 function conciseSceneModulePrompt(typeId, facts) {
@@ -11354,8 +11375,7 @@ function conciseSceneModulePrompt(typeId, facts) {
   const isSellingPoint = ["5", "6"].includes(typeId);
   const pointGroup = typeId === "5" ? sellingPointGroups(facts, 0)
     : typeId === "6" ? sellingPointGroups(facts, 1) : [];
-  const plan = isSellingPoint ? visualPlanForPoints(pointGroup, facts) : null;
-  const route = plan?.route || visualPlanContext(facts).routes[typeId === "5" ? 0 : 1] || "flexible";
+  const { plan, route = "flexible" } = isSellingPoint ? sellingPointPlanForSlot(typeId, facts) : {};
   const option = compactSkuOptionText(facts.skuOption || shortOptionText(facts), facts);
   const productFacts = [
     facts.productName && `product ${facts.productName}`,
@@ -11419,12 +11439,12 @@ function conciseSceneModulePrompt(typeId, facts) {
     if (facts.productWeight || facts.capacity) blocks.push(`OTHER VERIFIED FACTS: ${[facts.productWeight && `Product Weight: ${facts.productWeight}`, facts.capacity && `Capacity: ${facts.capacity}`].filter(Boolean).join("; ")}. Show these as separate concise labels, never as ruler arrows.`);
     blocks.push(`${facts.isDifferentDesignSet ? "Show every different referenced set member clearly; place shared facts outside the member views and attach a member-specific measurement only to its matching member. " : ""}Only verified capacity or weight and one verified material or visible-structure label may occupy the side column. All dimensions belong beside their arrows or in a small parameter label when no axis is confirmed, and appear once. Do not add a benefit, use, output, performance icon or feature callout to this parameter chart. Keep each part-specific measurement arrow visually proportional to that small part, not nearly as long as the whole-product dimension. Current editable fields override stale measurements in reference images; add no unsupported specs. Do not invent, alter or emphasize tiny printed numbers on the product body; if source markings cannot be copied faithfully, keep them visually unobtrusive and put all required values in external chart labels.`);
   } else if (isSellingPoint) {
-    const claims = limitedSellingPoints(pointGroup, 2);
+    const claims = pointGroup;
     const headline = sellingPointHeadlineForClaim(claims[0], plan?.label);
     const bodyCopy = sellingPointBodyCopy(claims[0]);
     blocks.push(route === "product_proof"
-      ? `TASK: Present only this source-verified selling point: ${claims.join(" + ") || "a source-supported physical product detail"}. Keep the product itself as the sole visual subject; use the headline and small explanation for an action-dependent benefit.`
-      : `TASK: Visually prove only this current selling point: ${claims.join(" + ") || "a source-supported physical product detail"}.`);
+      ? `TASK: Present only the source-verified selling points: ${claims.join(" + ")}. Keep the product itself as the sole visual subject; use concise copy for an action-dependent benefit.`
+      : `TASK: Visually prove only the selected selling points: ${claims.join(" + ")}.`);
     if (route === "product_proof") {
       blocks.push(`ROUTE: ${sellingPointVisualRouteRule(route)}`);
       blocks.push(sellingPointClaimVisualRule(claims, facts, route));
@@ -11450,7 +11470,9 @@ function conciseSceneModulePrompt(typeId, facts) {
         blocks.push(`VISUAL PLAN: ${plan.visual_prompt}`);
       }
     }
-    blocks.push(route === "product_proof"
+    blocks.push(claims.length > 1
+      ? `TEXT/LAYOUT: Give each selected claim its own compact, readable copy group. Align these groups with the photograph and preserve a clear visual hierarchy. ${sellingPointClaimCopyRule(claims, plan?.label)}`
+      : route === "product_proof"
       ? `TEXT/LAYOUT: Set "${headline}" as a refined 3–4-word English headline, one or two lines in a product-appropriate editorial typeface; keep it smaller than the product's visual mass. Set "${bodyCopy}" below in a clear lighter-weight size. Align both to the product geometry with generous open space and a subtle color echo. No centered block, banner, box, sticker, extra label or other words.`
       : `TEXT: Large English headline "${headline}" (3–4 words). Beneath it, one smaller supporting sentence: "${bodyCopy}". No other added text.`);
   } else if (typeId === "7") {
@@ -11567,14 +11589,14 @@ function featureModulePrompt(typeId, facts) {
     "6": {
       basic: basicImageRequirements("feature", "6"),
       details: productDetailText(facts, [], 5),
-      style: overallStyleText(facts, "6", `Selling-point product presentation. ${sellingPointImageTemplateRule(sellingPointGroup1, facts, "Feature template Image 6")} Product remains clear and accurate.`),
+      style: overallStyleText(facts, "6", `Selling-point product presentation. ${sellingPointImageTemplateRule(sellingPointGroup1, facts, "Feature template Image 6", "6")} Product remains clear and accurate.`),
     },
     "7": {
       basic: basicImageRequirements("feature", "7"),
       details: productDetailText(facts, [
         `Detail fields: ${detailInfo}`,
       ], 8),
-      style: overallStyleText(facts, "7", `Accurate product detail/material presentation. ${sellingPointImageTemplateRule(sellingPointGroup2, facts, "Feature template Image 7")} Distinct from Image 6; no unsupported claims.`, { includeHumanRule: false }),
+      style: overallStyleText(facts, "7", `Accurate product detail/material presentation. ${sellingPointImageTemplateRule(sellingPointGroup2, facts, "Feature template Image 7", "7")} Distinct from Image 6; no unsupported claims.`, { includeHumanRule: false }),
     },
     "8": {
       basic: basicImageRequirements("scene", "7"),
@@ -11700,7 +11722,7 @@ function genericFiveImageModulePrompt(typeId, facts) {
       ], 7),
       style: sceneOverallStyleText(facts, "4", [
         genericFiveImageIdentityRule(facts),
-        sellingPointImageTemplateRule(sellingPointGroup, facts, "Generic 5-image template Image 4"),
+        sellingPointImageTemplateRule(sellingPointGroup, facts, "Generic 5-image template Image 4", "4"),
       ].join(" ")),
     },
     "5": {
@@ -11822,7 +11844,7 @@ function referenceLinkModulePrompt(typeId, facts) {
         referenceInsight,
         "Use the reference blueprint proof method; do not force bending, stretching, waterproofing, non-slip, portability, or other claims unless verified.",
       ], 7),
-      style: overallStyleText(facts, "4", `${referenceRule} Execute slot composition exactly: ${blueprint.composition}. ${sellingPointImageTemplateRule(sellingPointGroups(facts, 0), facts, "Reference template Image 4")} Blueprint proof method: ${blueprint.proof}.`),
+      style: overallStyleText(facts, "4", `${referenceRule} Execute slot composition exactly: ${blueprint.composition}. ${sellingPointImageTemplateRule(sellingPointGroups(facts, 0), facts, "Reference template Image 4", "4")} Blueprint proof method: ${blueprint.proof}.`),
     },
     "5": {
       basic: blueprintBasic,
@@ -11868,9 +11890,8 @@ function referenceLinkTemplatePrompt(typeId, sku, data) {
 function promptFor(templateId, typeId, sku, data) {
   const facts = promptFacts(sku, data);
 
-  // Scene slot 6 is reserved for the second confirmed selling-point group.
-  // Do not repurpose it as a product display or manufacture a generic claim.
-  if (templateId === "scene" && typeId === "6" && !sellingPointGroups(facts, 1).length) {
+  if (templateId === "scene" && ["5", "6"].includes(typeId)
+      && !sellingPointGroupForImageTitle(templateId, typeId, facts).length) {
     return "";
   }
 
@@ -11890,14 +11911,8 @@ function promptFor(templateId, typeId, sku, data) {
 }
 
 function sellingPointGroupForImageTitle(templateId, typeId, facts) {
-  if (templateId === "reference" && typeId === "4") return sellingPointGroups(facts, 0);
-  if (templateId === "spec" && typeId === "6") return sellingPointGroups(facts, 0);
-  if (templateId === "scene" && typeId === "5") return sellingPointGroups(facts, 0);
-  if (templateId === "scene" && typeId === "6") return sellingPointGroups(facts, 1);
-  if (templateId === "feature" && typeId === "6") return sellingPointGroups(facts, 0);
-  if (templateId === "feature" && typeId === "7") return sellingPointGroups(facts, 1);
-  if (templateId === "plantTie" && typeId === "4") return sellingPointGroups(facts, 0);
-  return [];
+  const slotIndex = (sellingPointSlotIdsByTemplate[templateId] || []).indexOf(typeId);
+  return slotIndex >= 0 ? sellingPointGroups(facts, slotIndex) : [];
 }
 
 function promptImageDisplayTitle(template, type, facts) {
@@ -12166,9 +12181,7 @@ function operationEvidenceUrlForCard(templateId, type, facts) {
   const id = String(type?.id || "");
   if (["1B", "2", "7"].includes(id)) return facts.useBehavior.imageUrl || "";
   if (!["5", "6"].includes(id)) return "";
-  const points = sellingPointGroupForImageTitle(templateId, type.id, facts);
-  const slotIndex = id === "5" ? 0 : 1;
-  const route = visualPlanForPoints(points, facts)?.route || visualPlanContext(facts).routes[slotIndex] || "flexible";
+  const { route } = sellingPointPlanForSlot(id, facts);
   return route === "scene_use" ? facts.useBehavior.imageUrl || "" : "";
 }
 
@@ -12303,12 +12316,7 @@ function generationReferencesForCard(type, facts, sku, selected, templateId = se
   const measuredEvidence = new Set((sku?.sourceImageEvidence || [])
     .filter((item) => /(?:dimension|capacity|weight|material)/i.test(String(item.field || "")))
     .map((item) => item.imageUrl));
-  const isProductProof = ["5", "6"].includes(id) && (() => {
-    const points = sellingPointGroupForImageTitle(templateId, id, facts);
-    const slot = id === "5" ? 0 : 1;
-    return (visualPlanForPoints(points, facts)?.route
-      || visualPlanContext(facts).routes[slot]) === "product_proof";
-  })();
+  const isProductProof = ["5", "6"].includes(id) && sellingPointPlanForSlot(id, facts).route === "product_proof";
   if (id === "1A") return facts.isDifferentDesignSet
     ? compact(identity, ...nonIdentityClean)
     : compact(identity);
@@ -12328,9 +12336,7 @@ function requiredGenerationReferenceDetailsForCard(type, facts, sku, templateId 
   const required = [];
   const operationUrl = operationEvidenceUrlForCard(templateId, type, facts);
   if (operationUrl) required.push({ url: operationUrl, role: "operation", label: "系统默认·操作证据" });
-  const points = sellingPointGroupForImageTitle(templateId, type.id, facts);
-  const plan = points.length ? visualPlanForPoints(points, facts) : null;
-  const route = plan?.route || "flexible";
+  const { plan, route } = sellingPointPlanForSlot(type.id, facts);
   (plan?.evidenceUrls || []).forEach((url) => {
     if (route === "product_proof" && url === facts.useBehavior?.imageUrl) return;
     required.push({ url, role: "selling_point", label: "系统默认·卖点证据" });
@@ -12764,7 +12770,7 @@ async function generateImageForCard(cardKey, referenceMode = "manual") {
   const facts = promptFacts(sku, currentPromptData(sku));
   const points = sellingPointGroupForImageTitle(selectedTemplate().id, item.type.id, facts);
   if (points.length) {
-    const plan = visualPlanForPoints(points, facts);
+    const { plan, route } = sellingPointPlanForSlot(item.type.id, facts);
     if (plan?.humanDecision !== "show") {
       state.status = "needs_plan";
       state.message = plan?.humanDecision === "skip"
@@ -12776,7 +12782,6 @@ async function generateImageForCard(cardKey, referenceMode = "manual") {
     if (referenceMode === "auto") {
       // Product-feature images should not inherit an operation scene merely because
       // that image was evidence during analysis.
-      const route = plan.route || visualPlanContext(facts).routes[plan.groupIndex] || "flexible";
       const planReferences = (plan.evidenceUrls || []).filter((url) =>
         route !== "product_proof" || url !== facts.useBehavior?.imageUrl);
       state.selectedReferences = Array.from(new Set([state.selectedReferences[0], ...planReferences, ...state.selectedReferences].filter(Boolean))).slice(0, MAX_SELECTED_REFERENCES);
@@ -13771,6 +13776,18 @@ function renderParameterPromptGrid() {
     else expandedParameterPrompts.add(activeItem.key);
     renderParameterPromptGrid();
   });
+  planGrid.querySelectorAll("[data-scene-selling-point-slot]").forEach((checkbox) => checkbox.addEventListener("change", () => {
+    const slot = checkbox.dataset.sceneSellingPointSlot;
+    const selection = sellingPointImageSelection(promptFacts(sku, currentPromptData(sku)), sku, selectedTemplate());
+    const choices = selection.groups.map((group) => group.map(comparablePromptItem));
+    choices[Number(slot)] = Array.from(planGrid.querySelectorAll(`[data-scene-selling-point-slot="${slot}"]:checked`), (input) =>
+      comparablePromptItem(selection.points[Number(input.value)]));
+    sku.sellingPointImageChoices = { ...(sku.sellingPointImageChoices || {}), scene: choices };
+    sku.sceneSellingPointOrderV2 = true;
+    visualPlanMessages.delete(sku.id);
+    renderAll();
+    planGrid.querySelector(`[data-scene-selling-point-slot="${slot}"][value="${checkbox.value}"]`)?.focus({preventScroll: true});
+  }));
   planGrid.querySelectorAll("[data-selling-point-slot]").forEach((select) => select.addEventListener("change", () => {
     const selection = sellingPointImageSelection(promptFacts(sku, currentPromptData(sku)), sku, selectedTemplate());
     const slotIndex = Number(select.dataset.sellingPointSlot);
@@ -13793,7 +13810,6 @@ function renderParameterPromptGrid() {
       ...(sku.sellingPointImageChoices || {}),
       [selectedTemplate().id]: groups.map((group) => group.map(comparablePromptItem)),
     };
-    if (selectedTemplate().id === "scene") sku.sceneSellingPointOrderV2 = true;
     visualPlanMessages.delete(sku.id);
     renderAll();
   }));
