@@ -96,11 +96,10 @@ def analysis_result_with_diagnostics(result: dict[str, object], image_count: int
 ARK_RESPONSES_URL = "https://ark.cn-beijing.volces.com/api/coding/v3/responses"
 DEFAULT_ARK_MODEL = "doubao-seed-2.1-lite"
 DEFAULT_GRSAI_BASE_URL = "https://grsai.dakka.com.cn"
-GRSAI_MODELS = {"gpt-image-2", "gpt-image-2-vip", "nano-banana-pro"}
+GRSAI_NANO_BANANA_MODELS = {"nano-banana-pro", "nano-banana-3"}
 GRSAI_SQUARE_SIZES = {
-    "gpt-image-2": {"1024x1024"},
-    "gpt-image-2-vip": {"1024x1024", "2048x2048", "2880x2880"},
-    "nano-banana-pro": {"1K", "2K", "4K"},
+    "gpt-image-2": frozenset({"1024x1024"}),
+    **dict.fromkeys(GRSAI_NANO_BANANA_MODELS, frozenset({"1K", "2K", "4K"})),
 }
 GRSAI_TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{6,160}$")
 USER_AGENT = (
@@ -2019,14 +2018,14 @@ class PromptToolHandler(SimpleHTTPRequestHandler):
     def _handle_image_generation(self, payload: dict[str, object]) -> None:
         model = clean_text(payload.get("model"), 80)
         prompt = str(payload.get("prompt") or "").strip()
-        aspect_ratio = clean_text(payload.get("aspectRatio") or payload.get("size"), 40)
-        if model not in GRSAI_MODELS:
+        size = clean_text(payload.get("aspectRatio") or payload.get("size"), 40)
+        if model not in GRSAI_SQUARE_SIZES:
             self._send_json({"status": "failed", "error": "不支持的生图模型"}, 400)
             return
         if not prompt or len(prompt) > MAX_IMAGE_PROMPT_CHARS:
             self._send_json({"status": "failed", "error": "提示词为空或过长"}, 400)
             return
-        if aspect_ratio not in GRSAI_SQUARE_SIZES[model]:
+        if size not in GRSAI_SQUARE_SIZES[model]:
             self._send_json({"status": "failed", "error": "当前模型不支持该图片尺寸"}, 400)
             return
         raw_images = payload.get("images", [])
@@ -2037,14 +2036,15 @@ class PromptToolHandler(SimpleHTTPRequestHandler):
         if len(images) != len(raw_images):
             self._send_json({"status": "failed", "error": "参考图必须是有效的 HTTP/HTTPS 链接或 JPG/PNG/WebP Base64 图片"}, 400)
             return
+        uses_image_size = model in GRSAI_NANO_BANANA_MODELS
         request_body: dict[str, object] = {
             "model": model,
             "prompt": prompt,
-            "aspectRatio": "1:1" if model == "nano-banana-pro" else aspect_ratio,
+            "aspectRatio": "1:1" if uses_image_size else size,
             "replyType": "async",
         }
-        if model == "nano-banana-pro":
-            request_body["imageSize"] = aspect_ratio
+        if uses_image_size:
+            request_body["imageSize"] = size
         if images:
             request_body["images"] = images
         result, status = self._grsai_request("/v1/api/generate", request_body)

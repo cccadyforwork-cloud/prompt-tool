@@ -11928,6 +11928,14 @@ function renderFacts() {
   renderParameterPromptGrid();
 }
 
+const DEFAULT_IMAGE_GENERATION_MODEL = "gpt-image-2";
+const NANO_BANANA_IMAGE_SIZES = ["1K", "2K", "4K"];
+const IMAGE_GENERATION_MODELS = new Map([
+  [DEFAULT_IMAGE_GENERATION_MODEL, { label: "GPT Image 2", sizes: ["1024x1024"] }],
+  ["nano-banana-pro", { label: "Nano Banana Pro", sizes: NANO_BANANA_IMAGE_SIZES }],
+  ["nano-banana-3", { label: "Nano Banana 3", sizes: NANO_BANANA_IMAGE_SIZES }],
+]);
+
 function imageGenerationState(cardKey) {
   if (!imageGenerationByCard[cardKey]) {
     const savedSelection = savedReferenceSelectionByCard[cardKey];
@@ -11940,11 +11948,14 @@ function imageGenerationState(cardKey) {
       ? persistedImageHistory[cardKey].map(normalizeGenerationHistoryRecord).filter(Boolean)
       : [];
     const latest = history[history.length - 1] || null;
-    const savedSettings = savedImageSettingsByCard[cardKey] || {};
+    const settings = [savedImageSettingsByCard[cardKey], latest]
+      .find((entry) => IMAGE_GENERATION_MODELS.has(entry?.model));
+    const model = settings?.model || DEFAULT_IMAGE_GENERATION_MODEL;
+    const { sizes } = IMAGE_GENERATION_MODELS.get(model);
+    const savedSize = settings?.size || (latest?.model === model ? latest.size : "");
     imageGenerationByCard[cardKey] = {
-      model: ["gpt-image-2", "gpt-image-2-vip", "nano-banana-pro"].includes(savedSettings.model)
-        ? savedSettings.model : (latest?.model || "gpt-image-2"),
-      size: savedSettings.size || latest?.size || "1024x1024",
+      model,
+      size: sizes.includes(savedSize) ? savedSize : sizes[0],
       status: "idle",
       message: "",
       images: latest?.images || [],
@@ -11978,7 +11989,7 @@ function normalizeGenerationHistoryRecord(record) {
       : images.filter((url) => /^https?:\/\//i.test(url)),
     cacheStatus: images.every((url) => /^data:image\//i.test(url)) ? "complete" : String(record.cacheStatus || "pending"),
     cacheError: String(record.cacheError || ""),
-    model: String(record.model || "gpt-image-2"),
+    model: String(record.model || DEFAULT_IMAGE_GENERATION_MODEL),
     size: String(record.size || "1024x1024"),
     promptSnapshot: String(record.promptSnapshot || ""),
     referenceSnapshot: Array.isArray(record.referenceSnapshot)
@@ -12095,11 +12106,7 @@ function generationInputsChanged(cardKey, promptEn) {
 }
 
 function imageSizeOptions(model, selectedSize) {
-  const sizes = model === "nano-banana-pro"
-    ? ["1K", "2K", "4K"]
-    : model === "gpt-image-2-vip"
-      ? ["1024x1024", "2048x2048", "2880x2880"]
-      : ["1024x1024"];
+  const { sizes } = IMAGE_GENERATION_MODELS.get(model);
   return sizes.map((size) => `<option value="${size}" ${size === selectedSize ? "selected" : ""}>${size}</option>`).join("");
 }
 
@@ -12551,9 +12558,8 @@ function renderImageGenerator(cardKey) {
       </div>
       <div class="image-generator-controls">
         <select class="image-model-select" aria-label="生图模型" ${isBusy ? "disabled" : ""}>
-          <option value="gpt-image-2" ${state.model === "gpt-image-2" ? "selected" : ""}>GPT Image 2</option>
-          <option value="gpt-image-2-vip" ${state.model === "gpt-image-2-vip" ? "selected" : ""}>GPT Image 2 VIP</option>
-          <option value="nano-banana-pro" ${state.model === "nano-banana-pro" ? "selected" : ""}>Nano Banana Pro</option>
+          ${Array.from(IMAGE_GENERATION_MODELS, ([model, { label }]) =>
+            `<option value="${model}" ${state.model === model ? "selected" : ""}>${label}</option>`).join("")}
         </select>
         <select class="image-size-select" aria-label="图片尺寸" ${isBusy ? "disabled" : ""}>${imageSizeOptions(state.model, state.size)}</select>
         <button type="button" class="generate-image" ${isBusy ? "disabled" : ""}>${isBusy ? "生成中…" : "生成图片"}</button>
@@ -13420,7 +13426,7 @@ function bindImageGeneratorSection(section) {
   });
   section.querySelector(".image-model-select")?.addEventListener("change", (event) => {
     state.model = event.target.value;
-    state.size = state.model === "nano-banana-pro" ? "1K" : "1024x1024";
+    state.size = IMAGE_GENERATION_MODELS.get(state.model).sizes[0];
     savedImageSettingsByCard[cardKey] = { model: state.model, size: state.size };
     persistWorkspaceSnapshot();
     updateImageGenerator(cardKey);
